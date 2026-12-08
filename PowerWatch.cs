@@ -1,6 +1,7 @@
-// Build on x64 Windows: csc /nologo /optimize+ /platform:x64 PowerWatch.cs
+// Build on x64 Windows using the command in README.md.
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
@@ -29,6 +30,8 @@ sealed class Counters : IDisposable
         Add("energy", @"\Energy Meter(*)\Power");
         Add("cpu", @"\Process V2(*)\% Processor Time");
         Add("gpu", @"\GPU Engine(*)\Utilization Percentage");
+        Add("disk", @"\PhysicalDisk(*)\Disk Bytes/sec");
+        Add("net", @"\Network Interface(*)\Bytes Total/sec");
     }
     void Add(string key, string path)
     {
@@ -83,22 +86,91 @@ static class Power
     [DllImport("powrprof.dll")] static extern int CallNtPowerInformation(int level, IntPtr input, int inputSize, out Battery battery, int outputSize);
     [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out Status status);
     [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr key, out IntPtr guid);
+    [DllImport("powrprof.dll")] static extern uint PowerGetEffectiveOverlayScheme(out Guid scheme);
     [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerWriteDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerSetActiveScheme(IntPtr root, ref Guid scheme);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr pointer);
     public static Battery Read()
     {
         Battery b;
         return CallNtPowerInformation(5,IntPtr.Zero,0,out b,Marshal.SizeOf(typeof(Battery))) == 0 ? b : new Battery();
     }
-    public static double Setting(string subgroup, string id)
+    public static Guid ActivePlan()
+    {
+        IntPtr ptr;
+        if (PowerGetActiveScheme(IntPtr.Zero,out ptr)!=0) return Guid.Empty;
+        try { return (Guid)Marshal.PtrToStructure(ptr,typeof(Guid)); }
+        finally { LocalFree(ptr); }
+    }
+    public static string OverlayName(bool ac)
+    {
+        try {
+            var raw=Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+                ac ? "ActiveOverlayAcPowerScheme" : "ActiveOverlayDcPowerScheme",null);
+            Guid guid;
+            if (raw==null || !Guid.TryParse(raw.ToString(),out guid)) return "n/a";
+            switch(guid.ToString()) {
+                case "961cc777-2547-4f9d-8174-7d86181b8a7a":return "Best efficiency";
+                case "ded574b5-45a0-4f42-8737-46345c09c238":return "Best performance";
+                case "00000000-0000-0000-0000-000000000000":return "Balanced";
+                default:return "Custom";
+            }
+        } catch(UnauthorizedAccessException) {return "n/a";} catch(System.Security.SecurityException) {return "n/a";}
+    }
+    public static double Setting(string subgroup, string id, bool ac=false)
     {
         IntPtr scheme;
         if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return double.NaN;
         try {
             Guid sub = new Guid(subgroup), key = new Guid(id);
             uint value;
-            return PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref key, out value) == 0 ? value : double.NaN;
+            uint error=ac ? PowerReadACValueIndex(IntPtr.Zero, scheme, ref sub, ref key, out value) :
+                            PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref key, out value);
+            return error == 0 ? value : double.NaN;
         } finally { LocalFree(scheme); }
+    }
+    public static string AmdPreference()
+    {
+        Guid group=new Guid("c763b4ec-0e50-4b6b-9bed-2b92a6ee884e");
+        Guid id=new Guid("7ec1751b-60ed-4588-afb5-9819d3d77d90");
+        Status status;
+        if (!GetSystemPowerStatus(out status) || status.Line>1) return "n/a";
+        bool ac=status.Line==1;
+        double level=Setting(group.ToString(),id.ToString(),ac);
+        string source="plan";
+        Guid overlay;
+        if (PowerGetEffectiveOverlayScheme(out overlay)==0 && overlay!=Guid.Empty) {
+            IntPtr ptr=Marshal.AllocHGlobal(16);
+            try {
+                Marshal.StructureToPtr(overlay,ptr,false); uint index;
+                uint error=ac ? PowerReadACValueIndex(IntPtr.Zero,ptr,ref group,ref id,out index) :
+                                PowerReadDCValueIndex(IntPtr.Zero,ptr,ref group,ref id,out index);
+                if (error==0) {level=index;source="overlay";}
+            } finally {Marshal.FreeHGlobal(ptr);}
+        }
+        string[] names={"Battery saver","Better battery","Better performance","Best performance"};
+        return level>=0 && level<names.Length ? names[(int)level]+" ("+(ac ? "AC " : "battery ")+source+")" : "n/a";
+    }
+    public static string ChangeBatteryPolicy(Policy row, Guid plan, double original, uint value)
+    {
+        Status status;
+        if (!GetSystemPowerStatus(out status) || status.Line!=0) return "Connect to battery power to edit.";
+        if (plan==Guid.Empty || ActivePlan()!=plan || Setting(row.Group,row.Id)!=original)
+            return "The plan or value changed. Reopen the editor.";
+        if (value>row.Maximum || value<row.Minimum) return "Value outside the allowed range.";
+        if (value==original) return "Already set to "+row.Format(value)+".";
+        Guid group=new Guid(row.Group), id=new Guid(row.Id);
+        uint error=PowerWriteDCValueIndex(IntPtr.Zero,ref plan,ref group,ref id,value);
+        if (error!=0) return "Windows denied the write (code "+error+").";
+        if (ActivePlan()==plan) error=PowerSetActiveScheme(IntPtr.Zero,ref plan);
+        if (error!=0) {
+            uint undo=PowerWriteDCValueIndex(IntPtr.Zero,ref plan,ref group,ref id,(uint)original);
+            return undo==0 ? "Activation failed. Previous setting restored." : "Activation and rollback failed. Check Windows power options.";
+        }
+        if (ActivePlan()!=plan) return "Saved in the previous plan; active plan changed.";
+        return Setting(row.Group,row.Id)==value ? "Battery setting saved: "+row.Name+" = "+row.Format(value)+"." : "Read-back differed. Review the displayed policy.";
     }
 }
 
@@ -179,16 +251,26 @@ sealed class Radeon : IDisposable
             if (index >= 0) sensors = Marshal.AllocHGlobal(SensorBytes);
         } catch (DllNotFoundException) {} catch (EntryPointNotFoundException) {}
     }
+    public double ClockMHz=double.NaN, Load=double.NaN, Temperature=double.NaN;
+    double Sensor(int id)
+    {
+        int offset=4+id*8;
+        int value=Marshal.ReadInt32(sensors,offset+4);
+        return Marshal.ReadInt32(sensors,offset)==1 && value>=0 ? value : double.NaN;
+    }
     public double Watts()
     {
+        ClockMHz=Load=Temperature=double.NaN;
         if (sensors == IntPtr.Zero) return double.NaN;
         const int gfx = 4 + 30*8; // PMLOG_GFX_POWER
         Marshal.WriteInt32(sensors, SensorBytes);
         Marshal.WriteInt32(sensors,gfx,0);
         try {
-            if (ADL2_New_QueryPMLogData_Get(context,index,sensors) != 0 || Marshal.ReadInt32(sensors,gfx) != 1) return double.NaN;
-            int watts = Marshal.ReadInt32(sensors,gfx+4);
-            return watts >= 0 ? watts : double.NaN;
+            if (ADL2_New_QueryPMLogData_Get(context,index,sensors) != 0) return double.NaN;
+            ClockMHz=Sensor(1);
+            Load=Sensor(19);
+            Temperature=Sensor(28);
+            return Sensor(30);
         } catch (EntryPointNotFoundException) { return double.NaN; }
     }
     public void Dispose()
@@ -299,28 +381,40 @@ static class PowerWatch
         }
         return active;
     }
-    static void Draw(string screen,bool interactive)
+    static int previousLines;
+    static void Draw(Dashboard ui,bool interactive)
     {
+        string screen=ui.Text();
         if (!interactive) { Console.WriteLine(screen); return; }
         int width=Math.Max(1,Console.WindowWidth-1), height=Math.Max(1,Console.WindowHeight-1);
-        var lines=screen.TrimEnd().Split('\n');
+        var content=screen.TrimEnd().Split('\n');
+        int room=Math.Max(1,height-1);
+        ui.Scroll=Math.Min(ui.Scroll,Math.Max(0,content.Length-room));
+        var lines=new[]{Dashboard.Menu}.Concat(content.Skip(ui.Scroll).Take(room)).ToArray();
         Console.SetCursorPosition(0,Console.WindowTop);
         var buffer=new StringBuilder();
-        for (int i=0;i<Math.Min(height,lines.Length);i++)
+        int repaint=Math.Min(height,Math.Max(lines.Length,previousLines));
+        for (int i=0;i<repaint;i++)
         {
-            string line=lines[i].TrimEnd('\r');
+            string line=i<lines.Length ? lines[i].TrimEnd('\r') : "";
             buffer.Append(line.Substring(0,Math.Min(width,line.Length)).PadRight(width));
-            if (i+1<height && i+1<lines.Length) buffer.AppendLine();
+            if (i+1<repaint) buffer.AppendLine();
         }
         Console.Write(buffer);
+        previousLines=lines.Length;
     }
     static int Main(string[] args)
     {
         int interval=10, samples=0;
+        Page page=Page.Live;
         for (int i=0;i<args.Length;i++)
         {
             string arg=args[i]; int n;
-            if (arg=="--help") { Console.WriteLine("PowerWatch [--interval 2..120] [--samples N]   Q or Ctrl+C to quit"); return 0; }
+            if (arg=="--help") { Console.WriteLine(Arguments+"\n\n"+Dashboard.Guide); return 0; }
+            if (arg=="--view") {
+                if (++i>=args.Length || !Dashboard.ParsePage(args[i],out page))return Usage();
+                continue;
+            }
             if (i+1>=args.Length || !int.TryParse(args[++i],out n) || n<1) return Usage();
             if (arg=="--interval" && n>=2 && n<=120) interval=n;
             else if (arg=="--samples") samples=n;
@@ -328,12 +422,21 @@ static class PowerWatch
         }
         Thread.CurrentThread.CurrentCulture=CultureInfo.InvariantCulture;
         bool interactive=!Console.IsOutputRedirected && !Console.IsInputRedirected && samples==0;
+        var input=new ConcurrentQueue<ConsoleKeyInfo>();
+        var inputReady=new AutoResetEvent(false);
+        var events=new WaitHandle[]{Stop,inputReady};
         Console.CancelKeyPress+=(s,e)=>{ e.Cancel=true; Stop.Set(); };
         try {
             if (interactive) {
                 Console.Title="PowerWatch"; Console.Clear(); Console.CursorVisible=false;
                 var keys=new Thread(delegate() {
-                    try { while (Console.ReadKey(true).Key!=ConsoleKey.Q) {} Stop.Set(); }
+                    try {
+                        while(true) {
+                            var pressed=Console.ReadKey(true);
+                            if (pressed.Key==ConsoleKey.Q) {Stop.Set();break;}
+                            input.Enqueue(pressed);inputReady.Set();
+                        }
+                    }
                     catch (InvalidOperationException) {} catch (System.IO.IOException) {}
                 });
                 keys.IsBackground=true;
@@ -343,18 +446,30 @@ static class PowerWatch
             var graphics=new Graphics();
             using (var counters=new Counters())
             using (var radeon=new Radeon(graphics.RadeonLuid!=null))
+            using (var nvidia=new NvidiaMeter())
             using (var saver=new EnergySaver())
             {
+                var ui=new Dashboard(page,graphics,radeon,nvidia);
                 var history=new History();
                 var clock=Stopwatch.StartNew();
                 Power.Battery first=Power.Read();
                 double initial=BatteryWatts(first);
                 history.Update(clock.Elapsed.TotalSeconds,initial,interval);
                 counters.Collect();
+                if(interactive) Draw(ui,true);
                 double policyRead=-100, reserve=double.NaN, cap=double.NaN;
                 for (int sample=0; samples==0 || sample<samples; sample++)
                 {
-                    if (Stop.WaitOne(interval*1000)) break;
+                    long next=clock.ElapsedMilliseconds+interval*1000;
+                    while(clock.ElapsedMilliseconds<next) {
+                        int signaled=WaitHandle.WaitAny(events,(int)Math.Max(0,next-clock.ElapsedMilliseconds));
+                        if(signaled==0) return 0;
+                        if(signaled==1) {
+                            ConsoleKeyInfo key;
+                            while(input.TryDequeue(out key))ui.Key(key);
+                            Draw(ui,interactive);
+                        }
+                    }
                     double now=clock.Elapsed.TotalSeconds;
                     if (now-policyRead>=60) {
                         cap=Power.Setting("54533251-82be-4824-96c1-47b60b740d00","bc5038f7-23e0-4960-96da-33abaf5935ec");
@@ -374,6 +489,12 @@ static class PowerWatch
                     var cpu=valid ? counters.Read("cpu") : empty;
                     var gpu=valid ? counters.Read("gpu") : empty;
                     double package=SumWatts(meters,"_pkg"), cores=SumWatts(meters,"_core"), igpu=radeon.Watts();
+                    ui.GpuWatts=igpu;ui.NvidiaWatts=nvidia.Watts();
+                    double disk=double.NaN;
+                    var diskValues=valid ? counters.Read("disk") : empty;
+                    if (diskValues.ContainsKey("_total"))disk=diskValues["_total"]/1024;
+                    var net=valid ? counters.Read("net") : empty;
+                    double netRate=net.Count>0 ? net.Values.Sum()/1024 : double.NaN;
                     double other=watts>=package ? watts-package : double.NaN;
                     var apps=Activity(cpu,gpu,graphics.RadeonLuid,cores,igpu);
                     bool ranked=(!double.IsNaN(cores) && cpu.Count>0) || (!double.IsNaN(igpu) && gpu.Count>0 && graphics.RadeonLuid!=null);
@@ -390,7 +511,8 @@ static class PowerWatch
                     sb.AppendFormat("Ryzen APU      {0,-13} Outside APU   {1} (est.)\n",W(package),W(other));
                     sb.AppendFormat("  CPU cores    {0,-13} Radeon 780M   {1}\n",W(cores),W(igpu));
                     sb.AppendLine("  CPU and Radeon use separate meters and sampling windows.");
-                    sb.AppendLine("Discrete GPU   "+(graphics.Nvidia ? "NVIDIA present; watts included in outside-APU estimate" : "No NVIDIA adapter enumerated"));
+                    sb.AppendLine("Discrete GPU   "+(graphics.Nvidia ? nvidia.Enabled ? W(ui.NvidiaWatts)+" (included in outside APU)" : "NVIDIA present; page 4 enables optional watts" : "No NVIDIA adapter enumerated"));
+                    sb.AppendFormat("Disk I/O       {0,-13} Network I/O   {1}\n",Rate(disk),Rate(netRate));
                     sb.AppendFormat("Battery policy CPU max {0:0}%    Energy saver {1}\n",cap,saver.Mode);
                     sb.AppendLine();
                     sb.AppendLine("PROCESS                       PID      CPU      iGPU    Est. share");
@@ -404,7 +526,7 @@ static class PowerWatch
                     sb.AppendLine("Est. share allocates available CPU/iGPU watts by activity, including");
                     sb.AppendLine("idle power. iGPU % is the process's busiest Radeon engine.");
                     sb.Append("Mean spans up to 5 min on battery.   Q or Ctrl+C to quit");
-                    Draw(sb.ToString(),interactive);
+                    ui.Live=sb.ToString();Draw(ui,interactive);
                 }
             }
         } finally { if (interactive) { Console.CursorVisible=true; Console.WriteLine(); } }
@@ -414,5 +536,7 @@ static class PowerWatch
     {
         return b.Present!=0 && b.AC==0 && b.Discharging!=0 && b.Rate < -1 && b.Rate!=int.MinValue ? -b.Rate/1000.0 : double.NaN;
     }
-    static int Usage() { Console.Error.WriteLine("Usage: PowerWatch [--interval 2..120] [--samples positive-integer]"); return 2; }
+    static string Rate(double kib){return double.IsNaN(kib) ? "n/a" : kib.ToString("0")+" KiB/s";}
+    const string Arguments="PowerWatch [--interval 2..120] [--samples N] [--view live|battery|controls|tools|help]";
+    static int Usage() { Console.Error.WriteLine(Arguments); return 2; }
 }
